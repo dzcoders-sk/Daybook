@@ -41,7 +41,9 @@ Keep the schema-owner and admin credentials out of the web process where possibl
 
 Receipt upload requires all `S3_*` values and bucket CORS allowing `PUT` from `APP_URL` with the `Content-Type` header. The API verifies uploaded objects before attaching them to a ledger entry.
 
-Razorpay/Stripe checkout and webhook lifecycle processing, asynchronous large-report jobs, email/SMS delivery, malware scanning, rate limiting, MFA/OTP login, Redis caching/queues, and automated backup scheduling need their production provider/worker integrations. Those actions return explicit unavailable errors rather than simulating success. Do not expose the admin database role or object-storage credentials to the browser.
+Razorpay recurring checkout uses server-side `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, and plan IDs for each supported paid plan and billing cycle. Create Razorpay plans matching the Daybook prices (Starter: ₹499/month or ₹4,990/year; Pro: ₹999/month or ₹9,990/year), then set `RAZORPAY_PLAN_STARTER_MONTHLY`, `RAZORPAY_PLAN_STARTER_YEARLY`, `RAZORPAY_PLAN_PRO_MONTHLY`, and `RAZORPAY_PLAN_PRO_YEARLY` to their Razorpay plan IDs. Configure a Razorpay webhook at `/api/v1/billing/webhook/razorpay` for `subscription.activated`, `subscription.charged`, `subscription.halted`, `subscription.paused`, `subscription.resumed`, `subscription.cancelled`, `subscription.completed`, and `subscription.expired`; use the webhook secret generated in Razorpay, not the API key secret. The webhook uses `DATABASE_ADMIN_URL` to update subscriptions. Test with Razorpay test-mode keys, plans, and webhook before switching all four settings to live mode. Razorpay subscriptions are created for 100 billing cycles, and unpaid checkout links expire after seven days. Do not expose provider credentials or the admin database role to the browser.
+
+Stripe checkout, asynchronous large-report jobs, email/SMS delivery, malware scanning, rate limiting, MFA/OTP login, Redis caching/queues, and automated backup scheduling still need their provider/worker integrations.
 
 ## Validation
 

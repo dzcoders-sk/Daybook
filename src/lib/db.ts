@@ -35,6 +35,21 @@ function getAdminPool(): Pool {
   return adminPool;
 }
 
+export async function withAdminTransaction<T>(callback: (client: PoolClient) => Promise<T>): Promise<T> {
+  const client = await getAdminPool().connect();
+  try {
+    await client.query("BEGIN");
+    const result = await callback(client);
+    await client.query("COMMIT");
+    return result;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 export async function queryAdmin<T extends QueryResultRow = QueryResultRow>(
   text: string,
   values: unknown[] = [],

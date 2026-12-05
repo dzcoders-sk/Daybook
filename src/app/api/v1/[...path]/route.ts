@@ -13,9 +13,15 @@ import {
   requireUser,
   setRefreshCookie,
 } from "@/lib/auth";
-import { query, queryAdmin, withTransaction } from "@/lib/db";
+import { query, queryAdmin, withAdminTransaction, withTransaction } from "@/lib/db";
 import { failure, success } from "@/lib/http";
 import { makePdf, makeXlsx, type ExportRow } from "@/lib/report-export";
+import {
+  razorpayPlanSchema,
+  razorpayRequest,
+  razorpaySubscriptionSchema,
+  validRazorpayWebhookSignature,
+} from "@/lib/razorpay";
 import { createDownloadUrl, createUploadUrl, inspectUploadedFile } from "@/lib/storage";
 import { loginSchema, registerSchema, transactionSchema } from "@/lib/validation";
 
@@ -1274,6 +1280,298 @@ async function billingPlans(): Promise<Response> {
   return success({ data: plans.rows });
 }
 
+const razorpayPlanEnvironment: Record<string, Partial<Record<"monthly" | "yearly", string>>> = {
+  STARTER: { monthly: "RAZORPAY_PLAN_STARTER_MONTHLY", yearly: "RAZORPAY_PLAN_STARTER_YEARLY" },
+  PRO: { monthly: "RAZORPAY_PLAN_PRO_MONTHLY", yearly: "RAZORPAY_PLAN_PRO_YEARLY" },
+};
+
+function minorUnits(amount: string): number {
+  const value = cents(amount);
+  if (value <= 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new AuthError("INVALID_PLAN_PRICE", "The selected plan price is not supported for checkout.", 400);
+  }
+  return Number(value);
+}
+
+async function billingCheckout(request: Request): Promise<Response> {
+  const user = await requireTenantUser(request);
+  assertRole(user, ["OWNER", "INDIVIDUAL"]);
+  const input = validate(z.object({
+    plan_code: z.string().trim().toUpperCase().regex(/^[A-Z0-9_-]{2,32}$/),
+    billing_cycle: z.enum(["monthly", "yearly"]).default("monthly"),
+  }), await bodyJson(request));
+  const planEnvironmentName = razorpayPlanEnvironment[input.plan_code]?.[input.billing_cycle];
+  if (!planEnvironmentName) {
+    throw new AuthError("RAZORPAY_PLAN_NOT_CONFIGURED", "Razorpay checkout is not available for this plan.", 400);
+  }
+  const razorpayPlanId = process.env[planEnvironmentName];
+  if (!razorpayPlanId || !/^plan_[A-Za-z0-9]+$/.test(razorpayPlanId)) {
+    throw new AuthError(
+      "RAZORPAY_PLAN_NOT_CONFIGURED",
+      `Set ${planEnvironmentName} to the matching plan ID from Razorpay.`,
+      503,
+    );
+  }
+
+  const checkout = await withTransaction(user.tenantId, async (client) => {
+    const currentResult = await client.query(
+      `SELECT s.provider, s.provider_subscription_id, s.status, p.code AS plan_code, t.currency
+       FROM subscriptions s
+       JOIN subscription_plans p ON p.id = s.plan_id
+       JOIN tenants t ON t.id = s.tenant_id
+       WHERE s.tenant_id = $1
+       FOR UPDATE OF s`,
+      [user.tenantId],
+    );
+    const current = currentResult.rows[0] as {
+      provider: string | null;
+      provider_subscription_id: string | null;
+      status: string;
+      plan_code: string;
+      currency: string;
+    } | undefined;
+    if (!current) throw new AuthError("SUBSCRIPTION_NOT_FOUND", "Workspace subscription was not found.", 404);
+    if (current.provider_subscription_id && !["CANCELED", "EXPIRED"].includes(current.status)) {
+      throw new AuthError("CHECKOUT_ALREADY_PENDING", "A Razorpay subscription is already linked to this workspace.", 409);
+    }
+    if (current.plan_code !== "FREE" && !["CANCELED", "EXPIRED"].includes(current.status)) {
+      throw new AuthError(
+        "PLAN_CHANGE_UNAVAILABLE",
+        "Cancel the current paid subscription before starting another plan.",
+        409,
+      );
+    }
+
+    const planResult = await client.query(
+      `SELECT id, code, price_monthly::text, price_yearly::text
+       FROM subscription_plans WHERE code = $1 AND is_active = TRUE`,
+      [input.plan_code],
+    );
+    const plan = planResult.rows[0] as {
+      id: string;
+      code: string;
+      price_monthly: string;
+      price_yearly: string;
+    } | undefined;
+    if (!plan) throw new AuthError("PLAN_NOT_FOUND", "The selected plan is unavailable.", 404);
+    const amount = input.billing_cycle === "monthly" ? plan.price_monthly : plan.price_yearly;
+    const expectedAmount = minorUnits(amount);
+    const providerPlan = await razorpayRequest(
+      `/plans/${encodeURIComponent(razorpayPlanId)}`,
+      razorpayPlanSchema,
+    );
+    const expectedPeriod = input.billing_cycle === "monthly" ? "monthly" : "yearly";
+    if (
+      providerPlan.period !== expectedPeriod ||
+      providerPlan.interval !== 1 ||
+      providerPlan.item.amount !== expectedAmount ||
+      providerPlan.item.currency !== current.currency
+    ) {
+      throw new AuthError(
+        "RAZORPAY_PLAN_MISMATCH",
+        `The configured Razorpay plan must match ${plan.code}, ${expectedPeriod} billing, ${amount} ${current.currency}.`,
+        503,
+      );
+    }
+
+    const providerSubscription = await razorpayRequest(
+      "/subscriptions",
+      razorpaySubscriptionSchema,
+      {
+        method: "POST",
+        body: {
+          plan_id: providerPlan.id,
+          quantity: 1,
+          total_count: 100,
+          customer_notify: true,
+          expire_by: Math.floor(Date.now() / 1000) + 7 * 24 * 60 * 60,
+          notes: {
+            tenant_id: user.tenantId,
+            plan_code: plan.code,
+            billing_cycle: input.billing_cycle,
+          },
+        },
+      },
+    );
+    await client.query(
+      `UPDATE subscriptions
+       SET provider = 'RAZORPAY', provider_subscription_id = $2,
+           cancel_at_period_end = FALSE, updated_at = NOW()
+       WHERE tenant_id = $1`,
+      [user.tenantId, providerSubscription.id],
+    );
+    return { checkout_url: providerSubscription.short_url };
+  });
+  return success(checkout);
+}
+
+async function cancelBilling(request: Request): Promise<Response> {
+  const user = await requireTenantUser(request);
+  assertRole(user, ["OWNER", "INDIVIDUAL"]);
+  const result = await withTransaction(user.tenantId, async (client) => {
+    const subscriptionResult = await client.query(
+      `SELECT provider, provider_subscription_id, status, cancel_at_period_end
+       FROM subscriptions WHERE tenant_id = $1 FOR UPDATE`,
+      [user.tenantId],
+    );
+    const subscription = subscriptionResult.rows[0] as {
+      provider: string | null;
+      provider_subscription_id: string | null;
+      status: string;
+      cancel_at_period_end: boolean;
+    } | undefined;
+    if (!subscription?.provider_subscription_id || subscription.provider !== "RAZORPAY") {
+      throw new AuthError("SUBSCRIPTION_NOT_CANCELLABLE", "There is no active Razorpay subscription to cancel.", 409);
+    }
+    if (subscription.cancel_at_period_end) return { cancel_at_period_end: true };
+    if (!["ACTIVE", "TRIALING", "PAST_DUE"].includes(subscription.status)) {
+      throw new AuthError("SUBSCRIPTION_NOT_CANCELLABLE", "This subscription cannot be canceled.", 409);
+    }
+    await razorpayRequest(
+      `/subscriptions/${encodeURIComponent(subscription.provider_subscription_id)}/cancel`,
+      z.object({ id: z.string(), status: z.string() }),
+      { method: "POST", body: { cancel_at_cycle_end: true } },
+    );
+    await client.query(
+      `UPDATE subscriptions SET cancel_at_period_end = TRUE, updated_at = NOW()
+       WHERE tenant_id = $1`,
+      [user.tenantId],
+    );
+    return { cancel_at_period_end: true };
+  });
+  return success(result);
+}
+
+const razorpayWebhookSchema = z.object({
+  event: z.string(),
+  payload: z.object({
+    subscription: z.object({
+      entity: z.object({
+        id: z.string(),
+        notes: z.record(z.string(), z.unknown()).optional(),
+        current_start: z.number().nullable().optional(),
+        current_end: z.number().nullable().optional(),
+      }).passthrough(),
+    }).optional(),
+  }).passthrough().optional(),
+}).passthrough();
+
+function webhookDate(seconds: number | null | undefined): Date | null {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds <= 0) return null;
+  const date = new Date(seconds * 1000);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+async function razorpayWebhook(request: Request): Promise<Response> {
+  const secret = process.env.RAZORPAY_WEBHOOK_SECRET;
+  if (!secret) {
+    throw new AuthError("RAZORPAY_WEBHOOK_NOT_CONFIGURED", "Set RAZORPAY_WEBHOOK_SECRET on the server.", 503);
+  }
+  const rawBody = await request.text();
+  if (!validRazorpayWebhookSignature(rawBody, request.headers.get("x-razorpay-signature"), secret)) {
+    throw new AuthError("INVALID_WEBHOOK_SIGNATURE", "Razorpay webhook signature is invalid.", 401);
+  }
+  const eventId = request.headers.get("x-razorpay-event-id");
+  if (!eventId || eventId.length > 128) {
+    throw new AuthError("INVALID_WEBHOOK_EVENT", "Razorpay event ID is missing or invalid.", 400);
+  }
+  let payload: unknown;
+  try {
+    payload = JSON.parse(rawBody);
+  } catch {
+    throw new AuthError("INVALID_WEBHOOK_EVENT", "Razorpay webhook body is not valid JSON.", 400);
+  }
+  const parsed = razorpayWebhookSchema.safeParse(payload);
+  if (!parsed.success) throw new AuthError("INVALID_WEBHOOK_EVENT", "Razorpay webhook payload is invalid.", 400);
+  const event = parsed.data;
+  const subscriptionEntity = event.payload?.subscription?.entity;
+  const result = await withAdminTransaction(async (client) => {
+    const insertedEvent = await client.query(
+      `INSERT INTO billing_webhook_events (provider, event_id, event_type, payload)
+       VALUES ('RAZORPAY', $1, $2, $3::jsonb)
+       ON CONFLICT (provider, event_id) DO NOTHING
+       RETURNING id`,
+      [eventId, event.event, rawBody],
+    );
+    if (!insertedEvent.rows[0]) return { duplicate: true };
+
+    const handledEvents = new Set([
+      "subscription.activated",
+      "subscription.charged",
+      "subscription.halted",
+      "subscription.paused",
+      "subscription.resumed",
+      "subscription.cancelled",
+      "subscription.completed",
+      "subscription.expired",
+    ]);
+    if (!handledEvents.has(event.event)) return { duplicate: false };
+    if (!subscriptionEntity) throw new Error("Razorpay subscription event did not include a subscription entity.");
+
+    const localResult = await client.query(
+      `SELECT s.tenant_id
+       FROM subscriptions s
+       WHERE s.provider = 'RAZORPAY' AND s.provider_subscription_id = $1
+       FOR UPDATE`,
+      [subscriptionEntity.id],
+    );
+    const local = localResult.rows[0] as { tenant_id: string } | undefined;
+    if (!local) throw new Error("Razorpay subscription is not linked to a Daybook workspace.");
+    const noteTenantId = subscriptionEntity.notes?.tenant_id;
+    if (typeof noteTenantId === "string" && noteTenantId !== local.tenant_id) {
+      throw new Error("Razorpay subscription tenant does not match the linked workspace.");
+    }
+
+    const currentStart = webhookDate(subscriptionEntity.current_start);
+    const currentEnd = webhookDate(subscriptionEntity.current_end);
+    if (event.event === "subscription.activated" || event.event === "subscription.charged") {
+      const planCode = subscriptionEntity.notes?.plan_code;
+      if (typeof planCode !== "string") throw new Error("Razorpay subscription is missing its Daybook plan code.");
+      const plan = await client.query("SELECT id FROM subscription_plans WHERE code = $1", [planCode]);
+      if (!plan.rows[0]) throw new Error("Razorpay subscription references an unknown Daybook plan.");
+      await client.query(
+        `UPDATE subscriptions
+         SET plan_id = $2, status = 'ACTIVE',
+             current_period_start = COALESCE($3, current_period_start),
+             current_period_end = COALESCE($4, current_period_end),
+             cancel_at_period_end = FALSE, updated_at = NOW()
+         WHERE provider = 'RAZORPAY' AND provider_subscription_id = $1`,
+        [subscriptionEntity.id, plan.rows[0].id, currentStart, currentEnd],
+      );
+    } else if (event.event === "subscription.halted" || event.event === "subscription.paused") {
+      await client.query(
+        `UPDATE subscriptions SET status = 'PAST_DUE', updated_at = NOW()
+         WHERE provider = 'RAZORPAY' AND provider_subscription_id = $1`,
+        [subscriptionEntity.id],
+      );
+    } else if (event.event === "subscription.resumed") {
+      await client.query(
+        `UPDATE subscriptions SET status = 'ACTIVE', updated_at = NOW()
+         WHERE provider = 'RAZORPAY' AND provider_subscription_id = $1`,
+        [subscriptionEntity.id],
+      );
+    } else {
+      const freePlan = await client.query("SELECT id FROM subscription_plans WHERE code = 'FREE'");
+      if (!freePlan.rows[0]) throw new Error("The FREE subscription plan has not been seeded.");
+      await client.query(
+        `UPDATE subscriptions
+         SET plan_id = $2, status = $3,
+             current_period_end = COALESCE($4, current_period_end),
+             cancel_at_period_end = FALSE, updated_at = NOW()
+         WHERE provider = 'RAZORPAY' AND provider_subscription_id = $1`,
+        [
+          subscriptionEntity.id,
+          freePlan.rows[0].id,
+          event.event === "subscription.cancelled" ? "CANCELED" : "EXPIRED",
+          currentEnd,
+        ],
+      );
+    }
+    return { duplicate: false };
+  });
+  return success({ received: true, duplicate: result.duplicate });
+}
+
 async function subscription(request: Request): Promise<Response> {
   const user = await requireTenantUser(request);
   assertRole(user, ["OWNER", "ADMIN", "INDIVIDUAL"]);
@@ -1282,6 +1580,8 @@ async function subscription(request: Request): Promise<Response> {
       `SELECT p.code AS plan_code, p.name AS plan_name, p.price_monthly::text, p.price_yearly::text,
         p.max_users, p.max_books, p.features, s.status, s.current_period_start, s.current_period_end,
         s.cancel_at_period_end,
+        (s.provider = 'RAZORPAY' AND s.provider_subscription_id IS NOT NULL
+          AND s.status IN ('ACTIVE', 'TRIALING', 'PAST_DUE')) AS can_cancel,
         (SELECT COUNT(*) FROM books b WHERE b.tenant_id = s.tenant_id AND b.is_archived = FALSE)::int AS books_used,
         (SELECT COUNT(*) FROM tenant_memberships m WHERE m.tenant_id = s.tenant_id AND m.status = 'ACTIVE')::int AS users_used
        FROM subscriptions s JOIN subscription_plans p ON p.id = s.plan_id WHERE s.tenant_id = $1`,
@@ -1404,17 +1704,35 @@ async function adminTenants(request: Request, tenantId?: string): Promise<Respon
     const result = tenantId
       ? await queryAdmin(
           `SELECT t.id, t.name, t.type, t.status, t.currency, t.created_at, p.code AS plan_code,
+             workspace_owner.owner_name, workspace_owner.owner_email,
              (SELECT COUNT(*)::int FROM tenant_memberships m WHERE m.tenant_id=t.id AND m.status='ACTIVE') AS active_users,
              (SELECT COUNT(*)::int FROM books b WHERE b.tenant_id=t.id AND b.is_archived=FALSE) AS active_books
            FROM tenants t LEFT JOIN subscriptions s ON s.tenant_id=t.id LEFT JOIN subscription_plans p ON p.id=s.plan_id
+           LEFT JOIN LATERAL (
+             SELECT u.full_name AS owner_name, u.email AS owner_email
+             FROM tenant_memberships m JOIN users u ON u.id=m.user_id
+             WHERE m.tenant_id=t.id AND m.role IN ('OWNER','INDIVIDUAL')
+             ORDER BY CASE WHEN m.status='ACTIVE' THEN 0 ELSE 1 END,
+                      CASE WHEN m.role='OWNER' THEN 0 ELSE 1 END, m.created_at
+             LIMIT 1
+           ) workspace_owner ON TRUE
            WHERE t.id=$1`,
           [tenantId],
         )
       : await queryAdmin(
           `SELECT t.id, t.name, t.type, t.status, t.currency, t.created_at, p.code AS plan_code,
+             workspace_owner.owner_name, workspace_owner.owner_email,
              (SELECT COUNT(*)::int FROM tenant_memberships m WHERE m.tenant_id=t.id AND m.status='ACTIVE') AS active_users,
              (SELECT COUNT(*)::int FROM books b WHERE b.tenant_id=t.id AND b.is_archived=FALSE) AS active_books
            FROM tenants t LEFT JOIN subscriptions s ON s.tenant_id=t.id LEFT JOIN subscription_plans p ON p.id=s.plan_id
+           LEFT JOIN LATERAL (
+             SELECT u.full_name AS owner_name, u.email AS owner_email
+             FROM tenant_memberships m JOIN users u ON u.id=m.user_id
+             WHERE m.tenant_id=t.id AND m.role IN ('OWNER','INDIVIDUAL')
+             ORDER BY CASE WHEN m.status='ACTIVE' THEN 0 ELSE 1 END,
+                      CASE WHEN m.role='OWNER' THEN 0 ELSE 1 END, m.created_at
+             LIMIT 1
+           ) workspace_owner ON TRUE
            WHERE ($1::text IS NULL OR t.name ILIKE '%' || $1 || '%')
            ORDER BY t.created_at DESC LIMIT 100`,
           [search],
@@ -1608,14 +1926,14 @@ async function dispatch(request: Request, context: RouteContext): Promise<Respon
   }
   if (parts[0] === "billing" && parts[1] === "plans" && method === "GET") return billingPlans();
   if (parts[0] === "billing" && parts[1] === "subscription" && method === "GET") return subscription(request);
+  if (parts[0] === "billing" && parts[1] === "webhook" && parts[2] === "razorpay" && method === "POST") {
+    return razorpayWebhook(request);
+  }
   if (parts[0] === "workspace" && parts.length === 1 && ["GET", "PATCH"].includes(method)) {
     return workspaceSettings(request, method);
   }
-  if (parts[0] === "billing" && ["checkout", "cancel"].includes(parts[1] ?? "") && method === "POST") {
-    const user = await requireTenantUser(request);
-    assertRole(user, ["OWNER", "INDIVIDUAL"]);
-    throw new AuthError("BILLING_PROVIDER_UNAVAILABLE", "Configure a billing provider before enabling checkout.", 503);
-  }
+  if (parts[0] === "billing" && parts[1] === "checkout" && method === "POST") return billingCheckout(request);
+  if (parts[0] === "billing" && parts[1] === "cancel" && method === "POST") return cancelBilling(request);
   if (parts[0] === "attachments" && parts[1] === "presign" && method === "POST") {
     const user = await requireTenantUser(request);
     const input = z.object({
